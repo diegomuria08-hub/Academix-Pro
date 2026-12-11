@@ -117,8 +117,9 @@ def SubjectsScreen(page: ft.Page, view_mode: str = "notas"):
 
             for c_num in (1, 2, 3):
                 c_w = UNIVERSITY_CORTE_WEIGHTS[c_num]
+                c_max_pts = round(max_scale * (c_w / 100.0), 2)
                 c_evals = [ev for ev in evals if min(3, max(1, int(ev.get("corte_number", 1) or 1))) == c_num]
-                c_pts = 0.0
+                c_weighted_pts = 0.0
                 c_weight = 0.0
                 graded_count = 0
 
@@ -128,31 +129,31 @@ def SubjectsScreen(page: ft.Page, view_mode: str = "notas"):
                     w = float(ev.get("weight_percent", 0.0))
                     if score_val is not None:
                         pts = round(float(score_val) * (w / 100.0), 2)
-                        c_pts += pts
+                        c_weighted_pts += pts
                         c_weight += w
                         graded_count += 1
 
-                c_pts = round(c_pts, 2)
+                c_weighted_pts = round(c_weighted_pts, 2)
                 c_weight = round(c_weight, 1)
-                c_weighted_pts = round(c_pts * (c_w / 100.0), 2)
 
-                if graded_count > 0:
+                if graded_count > 0 and c_weight > 0:
                     has_any_graded = True
-                    c_grade = c_pts
+                    c_grade = round((c_weighted_pts / c_weight) * 100.0, 2)
                 else:
                     c_grade = None
 
                 total_weighted_pts += c_weighted_pts
-                total_sem_eval_pct += (c_weight / 100.0) * c_w
+                total_sem_eval_pct += c_weight
 
                 cortes_summary.append({
                     "corte": c_num,
                     "weight_percent": c_w,
+                    "max_points": c_max_pts,
                     "grade": c_grade,
-                    "accumulated_points": c_pts,
+                    "accumulated_points": c_weighted_pts,
                     "weighted_points": c_weighted_pts,
                     "evaluated_percent": c_weight,
-                    "is_completed": c_weight >= 100.0,
+                    "is_completed": c_weight >= c_w,
                     "eval_count": len(c_evals),
                 })
 
@@ -160,9 +161,8 @@ def SubjectsScreen(page: ft.Page, view_mode: str = "notas"):
             sub["semester_definitiva"] = round(total_weighted_pts, 2) if has_any_graded else None
             sub["semester_evaluated_percent"] = round(total_sem_eval_pct, 1)
 
-            active_corte_data = next((item for item in cortes_summary if item["corte"] == selected_corte[0]), None)
-            accum_pts = active_corte_data["accumulated_points"] if active_corte_data else 0.0
-            accum_pct = active_corte_data["evaluated_percent"] if active_corte_data else 0.0
+            accum_pts = sub["semester_definitiva"] if sub["semester_definitiva"] is not None else 0.0
+            accum_pct = sub["semester_evaluated_percent"]
 
         is_passed = accum_pts >= passing_grade
         points_needed = round(max(0.0, passing_grade - accum_pts), 2) if not is_passed else 0.0
@@ -675,9 +675,10 @@ def SubjectsScreen(page: ft.Page, view_mode: str = "notas"):
                         if min(3, max(1, int(ev.get("corte_number", 1) or 1))) == target_corte_int and not (is_edit and ev["id"] == eval_to_edit["id"])
                     )
 
-                if existing_weight + weight > 100.0:
+                max_allowed = 100.0 if is_liceo else UNIVERSITY_CORTE_WEIGHTS[target_corte_int]
+                if existing_weight + weight > max_allowed:
                     scope_label = f"en el Lapso {target_lapso_int}" if is_liceo else f"en el Corte {target_corte_int}"
-                    modal_error.value = f"La ponderación acumulada ({existing_weight + weight:.1f}%) {scope_label} excedería el 100% permitido."
+                    modal_error.value = f"La ponderación acumulada ({existing_weight + weight:.1f}%) {scope_label} excedería el {max_allowed:.0f}% permitido."
                     modal_error.visible = True
                     page.update()
                     return
@@ -872,7 +873,7 @@ def SubjectsScreen(page: ft.Page, view_mode: str = "notas"):
         req_avg = sub.get("required_average_remaining")
 
         # Badge de Puntos Reales sobre 20
-        lapso_prefix = f"Lapso {selected_lapso[0]}: " if is_liceo else f"Corte {selected_corte[0]}: "
+        lapso_prefix = f"Lapso {selected_lapso[0]}: " if is_liceo else ""
         if accum_pct > 0:
             if is_passed:
                 avg_badge_text = f"⭐ {lapso_prefix}{accum_pts:.2f} / {int(max_scale)} pts (¡Aprobado!)"
@@ -891,7 +892,7 @@ def SubjectsScreen(page: ft.Page, view_mode: str = "notas"):
             avg_color = ft.Colors.with_opacity(0.6, ft.Colors.WHITE)
 
         # Texto descriptivo de proyección
-        period_term = f"el Lapso {selected_lapso[0]}" if is_liceo else f"el Corte {selected_corte[0]}"
+        period_term = f"el Lapso {selected_lapso[0]}" if is_liceo else "la materia"
         if is_passed:
             projection_desc = f"🎉 ¡Objetivo superado! Ya acumulaste {accum_pts:.2f} de los {int(passing_grade)} puntos requeridos para {period_term}."
             desc_color = AcademixColors.SUCCESS
@@ -1144,14 +1145,15 @@ def SubjectsScreen(page: ft.Page, view_mode: str = "notas"):
             for item in sub.get("cortes_summary", []) or []:
                 c_num = item["corte"]
                 c_w = int(item.get("weight_percent", UNIVERSITY_CORTE_WEIGHTS.get(c_num, 30)))
-                c_pts = item.get("accumulated_points", 0.0)
+                c_max_pts = item.get("max_points", round(max_scale * (c_w / 100.0), 2))
                 c_w_pts = item.get("weighted_points", 0.0)
+                c_grade = item.get("grade")
                 c_pct = item.get("evaluated_percent", 0.0)
                 is_selected = (c_num == selected_corte[0])
 
-                chip_label = f"C{c_num} ({c_w}%): {c_pts:.1f} pts (+{c_w_pts:.2f})" if c_pct > 0 else f"C{c_num} ({c_w}%): Sin notas"
+                chip_label = f"C{c_num} ({c_w}%): {c_w_pts:.2f}/{c_max_pts:.0f} pts" if c_pct > 0 else f"C{c_num} ({c_w}%): Sin notas"
                 chip_border_col = AcademixColors.CYAN_NEON if is_selected else ft.Colors.with_opacity(0.25, ft.Colors.WHITE)
-                chip_text_col = AcademixColors.CYAN_NEON if is_selected else (AcademixColors.SUCCESS if c_pts >= passing_grade else ft.Colors.with_opacity(0.8, ft.Colors.WHITE))
+                chip_text_col = AcademixColors.CYAN_NEON if is_selected else (AcademixColors.SUCCESS if (c_grade is not None and c_grade >= passing_grade) else ft.Colors.with_opacity(0.8, ft.Colors.WHITE))
 
                 def on_corte_chip_click(e, cn=c_num):
                     selected_corte[0] = cn
@@ -1298,7 +1300,7 @@ def SubjectsScreen(page: ft.Page, view_mode: str = "notas"):
                         [
                             ft.Row(
                                 [
-                                    ft.Text(f"Puntos Ganados ({'Lapso ' + str(selected_lapso[0]) if is_liceo else 'Corte ' + str(selected_corte[0])}): {accum_pts:.2f} / {int(max_scale)} pts", size=12, weight=ft.FontWeight.BOLD, color=AcademixColors.CYAN_NEON),
+                                    ft.Text(f"Puntos Ganados ({'Lapso ' + str(selected_lapso[0]) if is_liceo else 'Semestre'}): {accum_pts:.2f} / {int(max_scale)} pts", size=12, weight=ft.FontWeight.BOLD, color=AcademixColors.CYAN_NEON),
                                     ft.Text(f"Evaluado: {accum_pct:.0f}% de 100%", size=11, color=ft.Colors.with_opacity(0.7, ft.Colors.WHITE)),
                                 ],
                                 alignment=ft.MainAxisAlignment.SPACE_BETWEEN,

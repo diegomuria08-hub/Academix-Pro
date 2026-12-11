@@ -246,59 +246,53 @@ def calculate_subject_metrics(
             evaluated_weight = 0.0
 
     else:
-        # ─── LÓGICA UNIVERSITARIA POR 3 CORTES (30% / 30% / 40%) ───
+        # ─── LÓGICA UNIVERSITARIA POR 3 CORTES (30% / 30% / 40% del Semestre) ───
         has_any_graded = False
         total_weighted_pts = 0.0
         total_sem_eval_pct = 0.0
 
         for c_num in (1, 2, 3):
             c_weight = UNIVERSITY_CORTE_WEIGHTS[c_num]
+            c_max_pts = round(max_score * (c_weight / 100.0), 2)
             c_evals = [ev for ev in eval_responses if ev.corte_number == c_num]
-            c_accum_pts = 0.0
+            c_weighted_pts = 0.0
             c_eval_weight = 0.0
             graded_count = 0
 
             for ev in c_evals:
                 if ev.points_earned is not None:
-                    c_accum_pts += ev.points_earned
+                    c_weighted_pts += ev.points_earned
                     c_eval_weight += ev.weight_percent
                     graded_count += 1
 
-            c_accum_pts = round(c_accum_pts, 2)
+            c_weighted_pts = round(c_weighted_pts, 2)
             c_eval_weight = round(c_eval_weight, 1)
-            c_weighted_pts = round(c_accum_pts * (c_weight / 100.0), 2)
 
-            if graded_count > 0:
+            if graded_count > 0 and c_eval_weight > 0:
                 has_any_graded = True
-                corte_grade = c_accum_pts
+                corte_grade = round((c_weighted_pts / c_eval_weight) * 100.0, 2)
             else:
                 corte_grade = None
 
             total_weighted_pts += c_weighted_pts
-            total_sem_eval_pct += (c_eval_weight / 100.0) * c_weight
+            total_sem_eval_pct += c_eval_weight
 
             cortes_summary.append({
                 "corte": c_num,
                 "weight_percent": c_weight,
+                "max_points": c_max_pts,
                 "grade": corte_grade,
-                "accumulated_points": c_accum_pts,
+                "accumulated_points": c_weighted_pts,
                 "weighted_points": c_weighted_pts,
                 "evaluated_percent": c_eval_weight,
-                "is_completed": c_eval_weight >= 100.0,
+                "is_completed": c_eval_weight >= c_weight,
                 "eval_count": len(c_evals),
             })
 
         semester_definitiva = round(total_weighted_pts, 2) if has_any_graded else None
         semester_evaluated_percent = round(total_sem_eval_pct, 1)
-
-        # Datos del Corte Activo para los indicadores visuales de la tarjeta
-        active_corte_data = next((item for item in cortes_summary if item["corte"] == active_corte), None)
-        if active_corte_data:
-            accumulated_points = active_corte_data["accumulated_points"]
-            evaluated_weight = active_corte_data["evaluated_percent"]
-        else:
-            accumulated_points = 0.0
-            evaluated_weight = 0.0
+        accumulated_points = semester_definitiva if semester_definitiva is not None else 0.0
+        evaluated_weight = semester_evaluated_percent
 
     # Rendimiento porcentual normalizado sobre lo evaluado
     if evaluated_weight > 0:
@@ -543,17 +537,18 @@ def create_evaluation(db: Session, user: User, subject_id: str, eval_in: Evaluat
             detail=f"Has alcanzado el límite máximo de evaluaciones configuradas {scope_msg_para} ({max_evals} evaluaciones)."
         )
 
-    # Validar sumatoria de porcentaje acumulado (máximo 100% en ese lapso o corte)
+    # Validar sumatoria de porcentaje acumulado (100% por lapso en liceo, o 30%/30%/40% por corte en universidad)
     existing_weights_sum = (
         db.query(func.coalesce(func.sum(Evaluation.weight_percent), 0.0))
         .filter(Evaluation.subject_id == subject_id, scope_filter)
         .scalar()
     )
 
-    if (existing_weights_sum + eval_in.weight_percent) > 100.0:
+    max_allowed_weight = 100.0 if is_liceo else UNIVERSITY_CORTE_WEIGHTS[target_corte]
+    if (existing_weights_sum + eval_in.weight_percent) > max_allowed_weight:
         raise HTTPException(
             status_code=400,
-            detail=f"La ponderación acumulada ({existing_weights_sum + eval_in.weight_percent:.1f}%) {scope_msg_en} excedería el 100% permitido."
+            detail=f"La ponderación acumulada ({existing_weights_sum + eval_in.weight_percent:.1f}%) {scope_msg_en} excedería el {max_allowed_weight:.0f}% permitido."
         )
 
     status = "calificada" if eval_in.score is not None else "pendiente"
@@ -648,11 +643,12 @@ def update_evaluation(db: Session, user: User, eval_id: str, eval_in: Evaluation
             .filter(*filters)
             .scalar()
         )
-        if (other_weights_sum + new_weight) > 100.0:
+        max_allowed_weight = 100.0 if is_liceo else UNIVERSITY_CORTE_WEIGHTS[target_corte]
+        if (other_weights_sum + new_weight) > max_allowed_weight:
             scope_msg = f"en el Lapso {target_lapso}" if is_liceo else f"en el Corte {target_corte}"
             raise HTTPException(
                 status_code=400,
-                detail=f"La ponderación acumulada ({other_weights_sum + new_weight:.1f}%) {scope_msg} excedería el 100% permitido."
+                detail=f"La ponderación acumulada ({other_weights_sum + new_weight:.1f}%) {scope_msg} excedería el {max_allowed_weight:.0f}% permitido."
             )
 
     if eval_in.name is not None:
@@ -965,8 +961,8 @@ def get_academic_stats(db: Session, user: User) -> AcademicStatsResponse:
                 if is_pass:
                     passed_count += 1
         else:
-            if resp.accumulated_points > 0 or resp.accumulated_percent > 0:
-                lapso_grades_list.append(resp.accumulated_points)
+            if curr_avg is not None:
+                lapso_grades_list.append(curr_avg)
             if resp.semester_definitiva is not None:
                 semester_grades_list.append(resp.semester_definitiva)
                 sem_pct = resp.semester_evaluated_percent or 0.0
@@ -977,11 +973,8 @@ def get_academic_stats(db: Session, user: User) -> AcademicStatsResponse:
                         failed_count += 1
                 elif resp.semester_definitiva >= pass_score:
                     passed_count += 1
-                else:
-                    rem_sem = max(0.0, 100.0 - sem_pct)
-                    max_sem_possible = resp.semester_definitiva + max_scale * (rem_sem / 100.0)
-                    if max_sem_possible < pass_score:
-                        failed_count += 1
+                elif resp.max_possible_grade < pass_score:
+                    failed_count += 1
 
     real_gpa = round(sum(lapso_grades_list) / len(lapso_grades_list), 2) if lapso_grades_list else None
     annual_gpa = round(sum(annual_grades_list) / len(annual_grades_list), 2) if annual_grades_list else None
@@ -1039,27 +1032,15 @@ def calculate_grade_prediction(
     total_evals = int(tot_val if tot_val is not None else default_total_evals)
     target_grade = float(req.target_grade)
 
-    ctx = _get_user_academic_context(user)
-    is_liceo = ctx["is_liceo"]
-
-    # Evaluaciones ya calificadas
     completed_evals = [ev for ev in subject.evaluations if ev.grade and ev.grade.score is not None]
     num_completed = len(completed_evals)
 
     accumulated_points = 0.0
     evaluated_weight = 0.0
     for ev in completed_evals:
-        if is_liceo:
-            pts = round(ev.grade.score * (ev.weight_percent / 100.0), 2)
-            accumulated_points += pts
-            evaluated_weight += ev.weight_percent
-        else:
-            ev_corte = min(3, max(1, getattr(ev, "corte_number", 1) or 1))
-            corte_factor = UNIVERSITY_CORTE_WEIGHTS[ev_corte] / 100.0
-            eff_weight = ev.weight_percent * corte_factor
-            pts = round(ev.grade.score * (eff_weight / 100.0), 2)
-            accumulated_points += pts
-            evaluated_weight += eff_weight
+        pts = round(ev.grade.score * (ev.weight_percent / 100.0), 2)
+        accumulated_points += pts
+        evaluated_weight += ev.weight_percent
 
     accumulated_points = round(accumulated_points, 2)
     evaluated_weight = round(evaluated_weight, 1)
