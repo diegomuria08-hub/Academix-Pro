@@ -47,5 +47,6 @@ class AcademicSettings(Base):
     default_eval_count = Column(Integer, default=5)
     total_lapsos = Column(Integer, default=3, nullable=False)
     current_lapso = Column(Integer, default=1, nullable=False)
+    current_corte = Column(Integer, default=1, nullable=False)
     
     user = relationship("User", back_populates="settings")

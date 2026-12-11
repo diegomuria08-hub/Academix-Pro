@@ -46,6 +46,7 @@ class EvaluationCreate(BaseModel):
     date: Optional[date] = None
     score: Optional[float] = None  # Nota opcional al crear
     lapso_number: Optional[int] = 1
+    corte_number: Optional[int] = 1
 
 class EvaluationUpdate(BaseModel):
     name: Optional[str] = None
@@ -56,6 +57,7 @@ class EvaluationUpdate(BaseModel):
     score: Optional[float] = None
     status: Optional[str] = None
     lapso_number: Optional[int] = None
+    corte_number: Optional[int] = None
 
 class EvaluationResponse(BaseModel):
     id: str
@@ -69,6 +71,7 @@ class EvaluationResponse(BaseModel):
     max_grade: float = 20.0
     points_earned: Optional[float] = None  # Aporte real a la definitiva: score * (weight / 100)
     lapso_number: int = 1
+    corte_number: int = 1
     grade: Optional[GradeResponse] = None
 
     class Config:
@@ -124,6 +127,11 @@ class SubjectResponse(BaseModel):
     lapso_number: Optional[int] = None
     lapsos_summary: Optional[List[dict]] = None  # Resumen por lapso: [{lapso, grade, evaluated_percent, is_passed}]
     annual_definitiva: Optional[float] = None    # Promedio acumulado de todos los lapsos
+    # Campos específicos para Universidad (3 Cortes: 30%, 30%, 40%):
+    corte_number: Optional[int] = None
+    cortes_summary: Optional[List[dict]] = None  # Resumen por corte: [{corte, weight_percent, grade, weighted_points, accumulated_points, evaluated_percent, is_completed, eval_count}]
+    semester_definitiva: Optional[float] = None  # Nota ponderada acumulada del semestre (30% + 30% + 40%)
+    semester_evaluated_percent: Optional[float] = None  # % total del semestre evaluado (ej: 30% si Corte 1 al 100%)
     evaluations: List[EvaluationResponse] = []
 
     class Config:
@@ -207,6 +215,9 @@ class AcademicStatsResponse(BaseModel):
     total_lapsos: Optional[int] = 3
     current_lapso: Optional[int] = 1
     annual_gpa: Optional[float] = None  # Promedio general anual en liceo
+    total_cortes: Optional[int] = 3
+    current_corte: Optional[int] = 1
+    semester_gpa: Optional[float] = None  # Promedio ponderado semestral en universidad (3 Cortes)
     subjects: List[SubjectResponse] = []
 
 

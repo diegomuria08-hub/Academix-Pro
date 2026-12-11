@@ -68,11 +68,12 @@ def delete_subject(
 def get_evaluations_by_subject(
     subject_id: str,
     lapso: int = None,
+    corte: int = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """Lista todas las evaluaciones de una materia específica, opcionalmente filtradas por lapso."""
-    return academic_service.get_subject_evaluations(db, current_user, subject_id, lapso=lapso)
+    """Lista todas las evaluaciones de una materia específica, opcionalmente filtradas por lapso o corte."""
+    return academic_service.get_subject_evaluations(db, current_user, subject_id, lapso=lapso, corte=corte)
 
 @router.post("/subjects/{subject_id}/evaluations", response_model=EvaluationResponse, status_code=status.HTTP_201_CREATED)
 def create_evaluation(

@@ -46,6 +46,7 @@ class AcademicSettingsResponse(BaseModel):
     default_eval_count: int = 5
     total_lapsos: int = 3
     current_lapso: int = 1
+    current_corte: int = 1
 
     class Config:
         from_attributes = True
@@ -58,6 +59,7 @@ class AcademicSettingsUpdate(BaseModel):
     default_eval_count: Optional[int] = None
     total_lapsos: Optional[int] = None
     current_lapso: Optional[int] = None
+    current_corte: Optional[int] = None
 
 class UserResponse(BaseModel):
     id: str

@@ -128,6 +128,21 @@ def ProfileScreen(page: ft.Page, focus_settings: bool = False):
         label_style=ft.TextStyle(color=AcademixColors.CYAN_NEON, size=12),
     )
 
+    current_corte_dd = ft.Dropdown(
+        label="Corte Universitario Actual",
+        value=str(min(3, max(1, int(settings_data.get("current_corte", 1) or 1)))),
+        options=[
+            ft.dropdown.Option("1", "1° Corte (Vale 30%)"),
+            ft.dropdown.Option("2", "2° Corte (Vale 30%)"),
+            ft.dropdown.Option("3", "3° Corte (Vale 40%)"),
+        ],
+        filled=True,
+        bgcolor="#0F1E36",
+        color=ft.Colors.WHITE,
+        border=ft.OutlineInputBorder(border_radius=12, side=ft.BorderSide(color=AcademixColors.CYAN_NEON, width=1.2)),
+        label_style=ft.TextStyle(color=AcademixColors.CYAN_NEON, size=12),
+    )
+
     # ─── Handlers ───────────────────────────────────────────────
     def save_profile(e):
         st_val = student_type_dd.value
@@ -231,6 +246,7 @@ def ProfileScreen(page: ft.Page, focus_settings: bool = False):
                 "default_eval_count": int(default_evals_field.value or 4),
                 "total_lapsos": int(total_lapsos_dd.value or 3),
                 "current_lapso": int(current_lapso_dd.value or 1),
+                "current_corte": int(current_corte_dd.value or 1),
                 "evaluation_mode": "liceo" if student_type_dd.value == "high_school" else "university",
             }
         except ValueError:
@@ -338,17 +354,18 @@ def ProfileScreen(page: ft.Page, focus_settings: bool = False):
                 ft.Row(
                     [
                         ft.Icon(ft.Icons.SCHOOL, color=AcademixColors.YELLOW_NEON, size=18),
-                        ft.Text("Lapsos Escolares (Liceo / Bachillerato)", size=14, weight=ft.FontWeight.BOLD, color=ft.Colors.WHITE),
+                        ft.Text("Lapsos (Liceo) & Cortes (Universidad)", size=14, weight=ft.FontWeight.BOLD, color=ft.Colors.WHITE),
                     ],
                     spacing=8,
                 ),
                 ft.Text(
-                    "En Venezuela se cursan 3 lapsos por año escolar. Las materias se mantienen todo el año y al culminar los lapsos se calcula la definitiva final.",
+                    "Liceo: 3 lapsos equitativos. Universidad: 3 cortes por semestre (1° Corte 30%, 2° Corte 30%, 3° Corte 40%).",
                     size=11.5,
                     color=ft.Colors.with_opacity(0.65, ft.Colors.WHITE),
                 ),
                 ft.Column(
                     [
+                        current_corte_dd,
                         total_lapsos_dd,
                         current_lapso_dd,
                     ],
@@ -356,7 +373,7 @@ def ProfileScreen(page: ft.Page, focus_settings: bool = False):
                 ),
                 ft.Container(height=4),
                 ft.FilledButton(
-                    "Guardar Escala Académica y Lapsos",
+                    "Guardar Escala Académica",
                     icon=ft.Icons.CHECK,
                     on_click=save_settings,
                     style=ft.ButtonStyle(

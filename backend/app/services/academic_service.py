@@ -33,6 +33,29 @@ from fastapi import HTTPException
 import uuid
 
 
+UNIVERSITY_CORTE_WEIGHTS = {1: 30.0, 2: 30.0, 3: 40.0}
+
+
+def _get_user_academic_context(user: User) -> dict:
+    """Extrae la configuración y modalidad académica del usuario de forma uniforme."""
+    settings = user.settings or AcademicSettings(max_grade=20.0, passing_grade=10.0)
+    st_val = user.profile.student_type if user.profile else "university"
+    student_type = st_val.value if hasattr(st_val, "value") else str(st_val)
+    eval_mode = getattr(settings, "evaluation_mode", "university") or "university"
+    is_liceo = (student_type in ["high_school", "StudentType.high_school"] or eval_mode == "liceo")
+    return {
+        "default_passing": settings.passing_grade or 10.0,
+        "default_max": settings.max_grade or 20.0,
+        "eval_mode": eval_mode,
+        "default_evals": getattr(settings, "default_eval_count", 5) or (4 if is_liceo else 5),
+        "total_lapsos": getattr(settings, "total_lapsos", 3) or 3,
+        "current_lapso": getattr(settings, "current_lapso", 1) or 1,
+        "current_corte": min(3, max(1, getattr(settings, "current_corte", 1) or 1)),
+        "student_type": student_type,
+        "is_liceo": is_liceo,
+    }
+
+
 def get_or_create_active_period(db: Session, user_id: str, student_type: str = None) -> AcademicPeriod:
     """
     Retorna el periodo académico activo del usuario adaptado a su modalidad actual (Liceo o Universidad).
@@ -113,11 +136,13 @@ def calculate_subject_metrics(
     student_type: str = "university",
     total_lapsos: int = 3,
     current_lapso: int = 1,
+    current_corte: int = 1,
 ):
     """
     Motor de Cálculo Académico Adaptativo:
     - Escala 0 a 20 institucional (o configurada).
-    - Modalidad Universidad: Cálculo semestral ponderado sobre el 100% de la materia.
+    - Modalidad Universidad: 3 Cortes por materia (1° Corte 30%, 2° Corte 30%, 3° Corte 40%).
+      Cada corte se evalúa al 100% y la definitiva semestral es la suma ponderada (30% + 30% + 40%).
     - Modalidad Liceo/Secundaria: Evaluación por Lapsos Escolares (ej: 3 lapsos en Venezuela).
       Cada lapso se evalúa al 100% y la nota definitiva de la materia es el promedio de los lapsos.
     """
@@ -125,6 +150,7 @@ def calculate_subject_metrics(
     max_score = subject.max_grade_override if subject.max_grade_override is not None else default_max
 
     is_liceo = (student_type in ["high_school", "StudentType.high_school"] or evaluation_mode == "liceo")
+    active_corte = min(3, max(1, current_corte or 1))
 
     eval_responses = []
     for ev in subject.evaluations:
@@ -132,6 +158,7 @@ def calculate_subject_metrics(
         points_earned = None
         status = ev.status or "pendiente"
         ev_lapso = getattr(ev, "lapso_number", 1) or 1
+        ev_corte = min(3, max(1, getattr(ev, "corte_number", 1) or 1))
 
         if ev.grade is not None and ev.grade.score is not None:
             grade_resp = GradeResponse(
@@ -157,12 +184,16 @@ def calculate_subject_metrics(
                 max_grade=ev.max_grade or 20.0,
                 points_earned=points_earned,
                 lapso_number=ev_lapso,
+                corte_number=ev_corte,
                 grade=grade_resp,
             )
         )
 
     lapsos_summary = []
     annual_definitiva = None
+    cortes_summary = []
+    semester_definitiva = None
+    semester_evaluated_percent = 0.0
 
     if is_liceo:
         # ─── LÓGICA DE LICEO / SECUNDARIA POR LAPSOS ───
@@ -215,16 +246,59 @@ def calculate_subject_metrics(
             evaluated_weight = 0.0
 
     else:
-        # ─── LÓGICA UNIVERSITARIA ESTÁNDAR (Ponderado Semestral) ───
-        accumulated_points = 0.0
-        evaluated_weight = 0.0
-        for ev in eval_responses:
-            if ev.points_earned is not None:
-                accumulated_points += ev.points_earned
-                evaluated_weight += ev.weight_percent
+        # ─── LÓGICA UNIVERSITARIA POR 3 CORTES (30% / 30% / 40%) ───
+        has_any_graded = False
+        total_weighted_pts = 0.0
+        total_sem_eval_pct = 0.0
 
-        accumulated_points = round(accumulated_points, 2)
-        evaluated_weight = round(evaluated_weight, 1)
+        for c_num in (1, 2, 3):
+            c_weight = UNIVERSITY_CORTE_WEIGHTS[c_num]
+            c_evals = [ev for ev in eval_responses if ev.corte_number == c_num]
+            c_accum_pts = 0.0
+            c_eval_weight = 0.0
+            graded_count = 0
+
+            for ev in c_evals:
+                if ev.points_earned is not None:
+                    c_accum_pts += ev.points_earned
+                    c_eval_weight += ev.weight_percent
+                    graded_count += 1
+
+            c_accum_pts = round(c_accum_pts, 2)
+            c_eval_weight = round(c_eval_weight, 1)
+            c_weighted_pts = round(c_accum_pts * (c_weight / 100.0), 2)
+
+            if graded_count > 0:
+                has_any_graded = True
+                corte_grade = c_accum_pts
+            else:
+                corte_grade = None
+
+            total_weighted_pts += c_weighted_pts
+            total_sem_eval_pct += (c_eval_weight / 100.0) * c_weight
+
+            cortes_summary.append({
+                "corte": c_num,
+                "weight_percent": c_weight,
+                "grade": corte_grade,
+                "accumulated_points": c_accum_pts,
+                "weighted_points": c_weighted_pts,
+                "evaluated_percent": c_eval_weight,
+                "is_completed": c_eval_weight >= 100.0,
+                "eval_count": len(c_evals),
+            })
+
+        semester_definitiva = round(total_weighted_pts, 2) if has_any_graded else None
+        semester_evaluated_percent = round(total_sem_eval_pct, 1)
+
+        # Datos del Corte Activo para los indicadores visuales de la tarjeta
+        active_corte_data = next((item for item in cortes_summary if item["corte"] == active_corte), None)
+        if active_corte_data:
+            accumulated_points = active_corte_data["accumulated_points"]
+            evaluated_weight = active_corte_data["evaluated_percent"]
+        else:
+            accumulated_points = 0.0
+            evaluated_weight = 0.0
 
     # Rendimiento porcentual normalizado sobre lo evaluado
     if evaluated_weight > 0:
@@ -232,7 +306,7 @@ def calculate_subject_metrics(
     else:
         current_avg = None
 
-    # Estado de Aprobación y Proyección (por lapso en liceo o por semestre en uni)
+    # Estado de Aprobación y Proyección (por lapso en liceo o por corte activo en universidad)
     is_passed = accumulated_points >= passing_score
     points_needed = round(max(0.0, passing_score - accumulated_points), 2) if not is_passed else 0.0
 
@@ -272,6 +346,10 @@ def calculate_subject_metrics(
         lapso_number=current_lapso if is_liceo else None,
         lapsos_summary=lapsos_summary if is_liceo else None,
         annual_definitiva=annual_definitiva if is_liceo else None,
+        corte_number=active_corte if not is_liceo else None,
+        cortes_summary=cortes_summary if not is_liceo else None,
+        semester_definitiva=semester_definitiva if not is_liceo else None,
+        semester_evaluated_percent=semester_evaluated_percent if not is_liceo else None,
         evaluations=eval_responses,
     ), accumulated_points, current_avg, passing_score, is_passed
 
@@ -286,22 +364,13 @@ def get_user_subjects(db: Session, user: User) -> list[SubjectResponse]:
         .all()
     )
 
-    settings = user.settings or AcademicSettings(max_grade=20.0, passing_grade=10.0)
-    default_passing = settings.passing_grade or 10.0
-    default_max = settings.max_grade or 20.0
-    eval_mode = getattr(settings, "evaluation_mode", "university")
-    default_evals = getattr(settings, "default_eval_count", 5)
-    total_lapsos = getattr(settings, "total_lapsos", 3) or 3
-    current_lapso = getattr(settings, "current_lapso", 1) or 1
-
-    st_val = user.profile.student_type if user.profile else "university"
-    student_type = st_val.value if hasattr(st_val, "value") else str(st_val)
-
+    ctx = _get_user_academic_context(user)
     result = []
     for s in subjects:
         resp, _, _, _, _ = calculate_subject_metrics(
-            s, default_passing, default_max, eval_mode, default_evals,
-            student_type=student_type, total_lapsos=total_lapsos, current_lapso=current_lapso
+            s, ctx["default_passing"], ctx["default_max"], ctx["eval_mode"], ctx["default_evals"],
+            student_type=ctx["student_type"], total_lapsos=ctx["total_lapsos"],
+            current_lapso=ctx["current_lapso"], current_corte=ctx["current_corte"]
         )
         result.append(resp)
     return result
@@ -329,19 +398,11 @@ def create_subject(db: Session, user: User, subject_in: SubjectCreate) -> Subjec
     db.commit()
     db.refresh(db_subject)
 
-    settings = user.settings or AcademicSettings(max_grade=20.0, passing_grade=10.0)
-    default_passing = settings.passing_grade or 10.0
-    default_max = settings.max_grade or 20.0
-    eval_mode = getattr(settings, "evaluation_mode", "university")
-    default_evals = getattr(settings, "default_eval_count", 5)
-    total_lapsos = getattr(settings, "total_lapsos", 3) or 3
-    current_lapso = getattr(settings, "current_lapso", 1) or 1
-    st_val = user.profile.student_type if user.profile else "university"
-    student_type = st_val.value if hasattr(st_val, "value") else str(st_val)
-
+    ctx = _get_user_academic_context(user)
     resp, _, _, _, _ = calculate_subject_metrics(
-        db_subject, default_passing, default_max, eval_mode, default_evals,
-        student_type=student_type, total_lapsos=total_lapsos, current_lapso=current_lapso
+        db_subject, ctx["default_passing"], ctx["default_max"], ctx["eval_mode"], ctx["default_evals"],
+        student_type=ctx["student_type"], total_lapsos=ctx["total_lapsos"],
+        current_lapso=ctx["current_lapso"], current_corte=ctx["current_corte"]
     )
     return resp
 
@@ -364,19 +425,11 @@ def update_subject(db: Session, user: User, subject_id: str, subject_in: Subject
     db.commit()
     db.refresh(subject)
 
-    settings = user.settings or AcademicSettings(max_grade=20.0, passing_grade=10.0)
-    default_passing = settings.passing_grade or 10.0
-    default_max = settings.max_grade or 20.0
-    eval_mode = getattr(settings, "evaluation_mode", "university")
-    default_evals = getattr(settings, "default_eval_count", 5)
-    total_lapsos = getattr(settings, "total_lapsos", 3) or 3
-    current_lapso = getattr(settings, "current_lapso", 1) or 1
-    st_val = user.profile.student_type if user.profile else "university"
-    student_type = st_val.value if hasattr(st_val, "value") else str(st_val)
-
+    ctx = _get_user_academic_context(user)
     resp, _, _, _, _ = calculate_subject_metrics(
-        subject, default_passing, default_max, eval_mode, default_evals,
-        student_type=student_type, total_lapsos=total_lapsos, current_lapso=current_lapso
+        subject, ctx["default_passing"], ctx["default_max"], ctx["eval_mode"], ctx["default_evals"],
+        student_type=ctx["student_type"], total_lapsos=ctx["total_lapsos"],
+        current_lapso=ctx["current_lapso"], current_corte=ctx["current_corte"]
     )
     return resp
 
@@ -395,8 +448,8 @@ def delete_subject(db: Session, user: User, subject_id: str):
     return {"status": "success", "message": "Materia eliminada exitosamente"}
 
 
-def get_subject_evaluations(db: Session, user: User, subject_id: str, lapso: int = None) -> list[EvaluationResponse]:
-    """Lista todas las evaluaciones registradas de una materia, opcionalmente filtradas por lapso."""
+def get_subject_evaluations(db: Session, user: User, subject_id: str, lapso: int = None, corte: int = None) -> list[EvaluationResponse]:
+    """Lista todas las evaluaciones registradas de una materia, opcionalmente filtradas por lapso o corte."""
     subject = (
         db.query(Subject)
         .join(AcademicPeriod)
@@ -413,6 +466,8 @@ def get_subject_evaluations(db: Session, user: User, subject_id: str, lapso: int
     )
     if lapso is not None:
         query = query.filter(Evaluation.lapso_number == lapso)
+    if corte is not None:
+        query = query.filter(Evaluation.corte_number == corte)
 
     evaluations = query.order_by(Evaluation.date.asc(), Evaluation.name.asc()).all()
 
@@ -442,6 +497,7 @@ def get_subject_evaluations(db: Session, user: User, subject_id: str, lapso: int
                 max_grade=ev.max_grade or 20.0,
                 points_earned=points_earned,
                 lapso_number=getattr(ev, "lapso_number", 1) or 1,
+                corte_number=min(3, max(1, getattr(ev, "corte_number", 1) or 1)),
                 grade=grade_resp,
             )
         )
@@ -458,55 +514,46 @@ def create_evaluation(db: Session, user: User, subject_id: str, eval_in: Evaluat
     if not subject:
         raise HTTPException(status_code=404, detail="Materia no encontrada")
 
-    st_val = user.profile.student_type if user.profile else "university"
-    student_type_str = st_val.value if hasattr(st_val, "value") else str(st_val)
-    eval_mode = getattr(user.settings, "evaluation_mode", "university") if user.settings else "university"
-    is_liceo = (student_type_str in ["high_school", "StudentType.high_school"] or eval_mode == "liceo")
+    ctx = _get_user_academic_context(user)
+    is_liceo = ctx["is_liceo"]
 
-    target_lapso = eval_in.lapso_number or getattr(user.settings, "current_lapso", 1) or 1
+    target_lapso = eval_in.lapso_number or ctx["current_lapso"]
+    target_corte = eval_in.corte_number or ctx["current_corte"]
+    if not is_liceo and target_corte not in (1, 2, 3):
+        raise HTTPException(status_code=400, detail="El número de corte universitario debe ser 1, 2 o 3.")
 
-    # Validación de límite de evaluaciones planificadas por materia/periodo (o por lapso en liceo)
-    max_evals = getattr(subject, "max_evaluations", None)
-    if not max_evals and user.settings and getattr(user.settings, "default_eval_count", None):
-        max_evals = user.settings.default_eval_count
-    if not max_evals:
-        max_evals = 4 if is_liceo else 5
+    # Validación de límite de evaluaciones planificadas por lapso (liceo) o por corte (universidad)
+    max_evals = getattr(subject, "max_evaluations", None) or ctx["default_evals"]
 
-    if is_liceo:
-        current_evals_count = (
-            db.query(Evaluation)
-            .filter(Evaluation.subject_id == subject_id, Evaluation.lapso_number == target_lapso)
-            .count()
-        )
-    else:
-        current_evals_count = db.query(Evaluation).filter(Evaluation.subject_id == subject_id).count()
+    scope_filter = (
+        Evaluation.lapso_number == target_lapso if is_liceo else Evaluation.corte_number == target_corte
+    )
+    scope_msg_para = f"para el Lapso {target_lapso}" if is_liceo else f"para el Corte {target_corte}"
+    scope_msg_en = f"en el Lapso {target_lapso}" if is_liceo else f"en el Corte {target_corte}"
+
+    current_evals_count = (
+        db.query(Evaluation)
+        .filter(Evaluation.subject_id == subject_id, scope_filter)
+        .count()
+    )
 
     if current_evals_count >= max_evals:
-        scope_msg = f"para el Lapso {target_lapso}" if is_liceo else "para este periodo"
         raise HTTPException(
             status_code=400,
-            detail=f"Has alcanzado el límite máximo de evaluaciones configuradas {scope_msg} ({max_evals} evaluaciones)."
+            detail=f"Has alcanzado el límite máximo de evaluaciones configuradas {scope_msg_para} ({max_evals} evaluaciones)."
         )
 
-    # Validar sumatoria de porcentaje acumulado (máximo 100% en ese lapso si es liceo, o total si es uni)
-    if is_liceo:
-        existing_weights_sum = (
-            db.query(func.coalesce(func.sum(Evaluation.weight_percent), 0.0))
-            .filter(Evaluation.subject_id == subject_id, Evaluation.lapso_number == target_lapso)
-            .scalar()
-        )
-    else:
-        existing_weights_sum = (
-            db.query(func.coalesce(func.sum(Evaluation.weight_percent), 0.0))
-            .filter(Evaluation.subject_id == subject_id)
-            .scalar()
-        )
+    # Validar sumatoria de porcentaje acumulado (máximo 100% en ese lapso o corte)
+    existing_weights_sum = (
+        db.query(func.coalesce(func.sum(Evaluation.weight_percent), 0.0))
+        .filter(Evaluation.subject_id == subject_id, scope_filter)
+        .scalar()
+    )
 
     if (existing_weights_sum + eval_in.weight_percent) > 100.0:
-        scope_msg = f"en el Lapso {target_lapso}" if is_liceo else ""
         raise HTTPException(
             status_code=400,
-            detail=f"La ponderación acumulada ({existing_weights_sum + eval_in.weight_percent:.1f}%) {scope_msg} excedería el 100% permitido."
+            detail=f"La ponderación acumulada ({existing_weights_sum + eval_in.weight_percent:.1f}%) {scope_msg_en} excedería el 100% permitido."
         )
 
     status = "calificada" if eval_in.score is not None else "pendiente"
@@ -522,6 +569,7 @@ def create_evaluation(db: Session, user: User, subject_id: str, eval_in: Evaluat
         status=status,
         max_grade=20.0,
         lapso_number=target_lapso,
+        corte_number=target_corte,
     )
     db.add(db_eval)
     db.flush()
@@ -558,6 +606,7 @@ def create_evaluation(db: Session, user: User, subject_id: str, eval_in: Evaluat
         max_grade=db_eval.max_grade or 20.0,
         points_earned=points_earned,
         lapso_number=db_eval.lapso_number,
+        corte_number=db_eval.corte_number,
         grade=grade_resp,
     )
 
@@ -573,28 +622,37 @@ def update_evaluation(db: Session, user: User, eval_id: str, eval_in: Evaluation
     if not evaluation:
         raise HTTPException(status_code=404, detail="Evaluación no encontrada")
 
-    st_val = user.profile.student_type if user.profile else "university"
-    student_type_str = st_val.value if hasattr(st_val, "value") else str(st_val)
-    eval_mode = getattr(user.settings, "evaluation_mode", "university") if user.settings else "university"
-    is_liceo = (student_type_str in ["high_school", "StudentType.high_school"] or eval_mode == "liceo")
+    ctx = _get_user_academic_context(user)
+    is_liceo = ctx["is_liceo"]
 
     target_lapso = eval_in.lapso_number if eval_in.lapso_number is not None else (getattr(evaluation, "lapso_number", 1) or 1)
+    target_corte = eval_in.corte_number if eval_in.corte_number is not None else (getattr(evaluation, "corte_number", 1) or 1)
+    if not is_liceo and target_corte not in (1, 2, 3):
+        raise HTTPException(status_code=400, detail="El número de corte universitario debe ser 1, 2 o 3.")
 
-    if eval_in.weight_percent is not None and (eval_in.weight_percent != evaluation.weight_percent or target_lapso != evaluation.lapso_number):
+    new_weight = eval_in.weight_percent if eval_in.weight_percent is not None else evaluation.weight_percent
+    scope_changed = (
+        (eval_in.weight_percent is not None and eval_in.weight_percent != evaluation.weight_percent)
+        or (is_liceo and target_lapso != (getattr(evaluation, "lapso_number", 1) or 1))
+        or (not is_liceo and target_corte != (getattr(evaluation, "corte_number", 1) or 1))
+    )
+    if scope_changed:
         filters = [Evaluation.subject_id == evaluation.subject_id, Evaluation.id != eval_id]
         if is_liceo:
             filters.append(Evaluation.lapso_number == target_lapso)
+        else:
+            filters.append(Evaluation.corte_number == target_corte)
 
         other_weights_sum = (
             db.query(func.coalesce(func.sum(Evaluation.weight_percent), 0.0))
             .filter(*filters)
             .scalar()
         )
-        if (other_weights_sum + eval_in.weight_percent) > 100.0:
-            scope_msg = f"en el Lapso {target_lapso}" if is_liceo else ""
+        if (other_weights_sum + new_weight) > 100.0:
+            scope_msg = f"en el Lapso {target_lapso}" if is_liceo else f"en el Corte {target_corte}"
             raise HTTPException(
                 status_code=400,
-                detail=f"La ponderación acumulada ({other_weights_sum + eval_in.weight_percent:.1f}%) {scope_msg} excedería el 100% permitido."
+                detail=f"La ponderación acumulada ({other_weights_sum + new_weight:.1f}%) {scope_msg} excedería el 100% permitido."
             )
 
     if eval_in.name is not None:
@@ -609,6 +667,8 @@ def update_evaluation(db: Session, user: User, eval_id: str, eval_in: Evaluation
         evaluation.date = eval_in.date
     if eval_in.lapso_number is not None:
         evaluation.lapso_number = eval_in.lapso_number
+    if eval_in.corte_number is not None:
+        evaluation.corte_number = eval_in.corte_number
 
     if eval_in.score is not None:
         evaluation.status = "calificada"
@@ -649,6 +709,7 @@ def update_evaluation(db: Session, user: User, eval_id: str, eval_in: Evaluation
         max_grade=evaluation.max_grade or 20.0,
         points_earned=points_earned,
         lapso_number=getattr(evaluation, "lapso_number", 1) or 1,
+        corte_number=min(3, max(1, getattr(evaluation, "corte_number", 1) or 1)),
         grade=grade_resp,
     )
 
@@ -866,29 +927,27 @@ def get_academic_stats(db: Session, user: User) -> AcademicStatsResponse:
         .all()
     )
 
-    settings = user.settings or AcademicSettings(max_grade=20.0, passing_grade=10.0)
-    max_scale = settings.max_grade or 20.0
-    passing_grade = settings.passing_grade or 10.0
-    eval_mode = getattr(settings, "evaluation_mode", "university")
-    default_evals = getattr(settings, "default_eval_count", 5)
-    total_lapsos = getattr(settings, "total_lapsos", 3) or 3
-    current_lapso = getattr(settings, "current_lapso", 1) or 1
-
-    st_val = user.profile.student_type if user.profile else "university"
-    student_type = st_val.value if hasattr(st_val, "value") else str(st_val)
-    is_liceo = (student_type in ["high_school", "StudentType.high_school"] or eval_mode == "liceo")
+    ctx = _get_user_academic_context(user)
+    max_scale = ctx["default_max"]
+    passing_grade = ctx["default_passing"]
+    is_liceo = ctx["is_liceo"]
+    total_lapsos = ctx["total_lapsos"]
+    current_lapso = ctx["current_lapso"]
+    current_corte = ctx["current_corte"]
 
     subject_responses = []
     lapso_grades_list = []
     annual_grades_list = []
+    semester_grades_list = []
     passed_count = 0
     failed_count = 0
     total_evals = 0
 
     for s in subjects:
         resp, accum_pts, curr_avg, pass_score, is_pass = calculate_subject_metrics(
-            s, passing_grade, max_scale, eval_mode, default_evals,
-            student_type=student_type, total_lapsos=total_lapsos, current_lapso=current_lapso
+            s, passing_grade, max_scale, ctx["eval_mode"], ctx["default_evals"],
+            student_type=ctx["student_type"], total_lapsos=total_lapsos,
+            current_lapso=current_lapso, current_corte=current_corte
         )
         subject_responses.append(resp)
         total_evals += len(s.evaluations)
@@ -906,17 +965,27 @@ def get_academic_stats(db: Session, user: User) -> AcademicStatsResponse:
                 if is_pass:
                     passed_count += 1
         else:
-            if curr_avg is not None:
-                lapso_grades_list.append(curr_avg)
-                if is_pass or (resp.accumulated_percent >= 100.0 and accum_pts >= pass_score):
+            if resp.accumulated_points > 0 or resp.accumulated_percent > 0:
+                lapso_grades_list.append(resp.accumulated_points)
+            if resp.semester_definitiva is not None:
+                semester_grades_list.append(resp.semester_definitiva)
+                sem_pct = resp.semester_evaluated_percent or 0.0
+                if sem_pct >= 100.0:
+                    if resp.semester_definitiva >= pass_score:
+                        passed_count += 1
+                    else:
+                        failed_count += 1
+                elif resp.semester_definitiva >= pass_score:
                     passed_count += 1
-                elif resp.accumulated_percent >= 100.0 and accum_pts < pass_score:
-                    failed_count += 1
-                elif resp.max_possible_grade < pass_score:
-                    failed_count += 1
+                else:
+                    rem_sem = max(0.0, 100.0 - sem_pct)
+                    max_sem_possible = resp.semester_definitiva + max_scale * (rem_sem / 100.0)
+                    if max_sem_possible < pass_score:
+                        failed_count += 1
 
     real_gpa = round(sum(lapso_grades_list) / len(lapso_grades_list), 2) if lapso_grades_list else None
     annual_gpa = round(sum(annual_grades_list) / len(annual_grades_list), 2) if annual_grades_list else None
+    semester_gpa = round(sum(semester_grades_list) / len(semester_grades_list), 2) if semester_grades_list else None
 
     return AcademicStatsResponse(
         gpa=real_gpa,
@@ -930,6 +999,9 @@ def get_academic_stats(db: Session, user: User) -> AcademicStatsResponse:
         total_lapsos=total_lapsos if is_liceo else 1,
         current_lapso=current_lapso if is_liceo else 1,
         annual_gpa=annual_gpa if is_liceo else None,
+        total_cortes=3 if not is_liceo else 1,
+        current_corte=current_corte if not is_liceo else 1,
+        semester_gpa=semester_gpa if not is_liceo else None,
         subjects=subject_responses,
     )
 
@@ -967,6 +1039,9 @@ def calculate_grade_prediction(
     total_evals = int(tot_val if tot_val is not None else default_total_evals)
     target_grade = float(req.target_grade)
 
+    ctx = _get_user_academic_context(user)
+    is_liceo = ctx["is_liceo"]
+
     # Evaluaciones ya calificadas
     completed_evals = [ev for ev in subject.evaluations if ev.grade and ev.grade.score is not None]
     num_completed = len(completed_evals)
@@ -974,9 +1049,17 @@ def calculate_grade_prediction(
     accumulated_points = 0.0
     evaluated_weight = 0.0
     for ev in completed_evals:
-        pts = round(ev.grade.score * (ev.weight_percent / 100.0), 2)
-        accumulated_points += pts
-        evaluated_weight += ev.weight_percent
+        if is_liceo:
+            pts = round(ev.grade.score * (ev.weight_percent / 100.0), 2)
+            accumulated_points += pts
+            evaluated_weight += ev.weight_percent
+        else:
+            ev_corte = min(3, max(1, getattr(ev, "corte_number", 1) or 1))
+            corte_factor = UNIVERSITY_CORTE_WEIGHTS[ev_corte] / 100.0
+            eff_weight = ev.weight_percent * corte_factor
+            pts = round(ev.grade.score * (eff_weight / 100.0), 2)
+            accumulated_points += pts
+            evaluated_weight += eff_weight
 
     accumulated_points = round(accumulated_points, 2)
     evaluated_weight = round(evaluated_weight, 1)

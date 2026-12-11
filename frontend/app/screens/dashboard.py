@@ -128,11 +128,17 @@ def _build_stats_rows(stats_data):
                 gpa_prog = 0.0
                 gpa_sub = "Sin notas aún"
         else:
-            gpa_title = "Promedio General"
-            if gpa is not None:
+            gpa_title = "Promedio Semestral"
+            semester_gpa = stats_data.get("semester_gpa")
+            curr_corte = stats_data.get("current_corte", 1)
+            if semester_gpa is not None:
+                gpa_text = f"{semester_gpa:.2f}/{int(max_scale)}"
+                gpa_prog = min(1.0, semester_gpa / max_scale) if max_scale > 0 else 0.0
+                gpa_sub = "Cortes 30% / 30% / 40%"
+            elif gpa is not None:
                 gpa_text = f"{gpa:.2f}/{int(max_scale)}"
                 gpa_prog = min(1.0, gpa / max_scale) if max_scale > 0 else 0.0
-                gpa_sub = "Promedio acumulado"
+                gpa_sub = f"Corte actual {curr_corte}"
             else:
                 gpa_text = f"--/{int(max_scale)}"
                 gpa_prog = 0.0

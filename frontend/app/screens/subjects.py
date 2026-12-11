@@ -46,7 +46,15 @@ def SubjectsScreen(page: ft.Page, view_mode: str = "notas"):
             return int(state.current_user["settings"].get("current_lapso", 1) or 1)
         return 1
 
+    def get_initial_corte():
+        if state.current_user and state.current_user.get("settings"):
+            val = int(state.current_user["settings"].get("current_corte", 1) or 1)
+            return min(3, max(1, val))
+        return 1
+
+    UNIVERSITY_CORTE_WEIGHTS = {1: 30.0, 2: 30.0, 3: 40.0}
     selected_lapso = [get_initial_lapso()]
+    selected_corte = [get_initial_corte()]
 
     def recalculate_subject_metrics_locally(sub):
         max_scale = float(sub.get("max_scale", 20.0))
@@ -102,19 +110,59 @@ def SubjectsScreen(page: ft.Page, view_mode: str = "notas"):
             accum_pct = active_data["evaluated_percent"] if active_data else 0.0
 
         else:
-            accum_pts = 0.0
-            accum_pct = 0.0
-            for ev in evals:
-                grade_obj = ev.get("grade")
-                score_val = grade_obj.get("score") if grade_obj else None
-                weight = float(ev.get("weight_percent", 0.0))
-                if score_val is not None:
-                    pts_contrib = round(float(score_val) * (weight / 100.0), 2)
-                    accum_pts += pts_contrib
-                    accum_pct += weight
+            cortes_summary = []
+            has_any_graded = False
+            total_weighted_pts = 0.0
+            total_sem_eval_pct = 0.0
 
-            accum_pts = round(accum_pts, 2)
-            accum_pct = round(accum_pct, 1)
+            for c_num in (1, 2, 3):
+                c_w = UNIVERSITY_CORTE_WEIGHTS[c_num]
+                c_evals = [ev for ev in evals if min(3, max(1, int(ev.get("corte_number", 1) or 1))) == c_num]
+                c_pts = 0.0
+                c_weight = 0.0
+                graded_count = 0
+
+                for ev in c_evals:
+                    grade_obj = ev.get("grade")
+                    score_val = grade_obj.get("score") if grade_obj else None
+                    w = float(ev.get("weight_percent", 0.0))
+                    if score_val is not None:
+                        pts = round(float(score_val) * (w / 100.0), 2)
+                        c_pts += pts
+                        c_weight += w
+                        graded_count += 1
+
+                c_pts = round(c_pts, 2)
+                c_weight = round(c_weight, 1)
+                c_weighted_pts = round(c_pts * (c_w / 100.0), 2)
+
+                if graded_count > 0:
+                    has_any_graded = True
+                    c_grade = c_pts
+                else:
+                    c_grade = None
+
+                total_weighted_pts += c_weighted_pts
+                total_sem_eval_pct += (c_weight / 100.0) * c_w
+
+                cortes_summary.append({
+                    "corte": c_num,
+                    "weight_percent": c_w,
+                    "grade": c_grade,
+                    "accumulated_points": c_pts,
+                    "weighted_points": c_weighted_pts,
+                    "evaluated_percent": c_weight,
+                    "is_completed": c_weight >= 100.0,
+                    "eval_count": len(c_evals),
+                })
+
+            sub["cortes_summary"] = cortes_summary
+            sub["semester_definitiva"] = round(total_weighted_pts, 2) if has_any_graded else None
+            sub["semester_evaluated_percent"] = round(total_sem_eval_pct, 1)
+
+            active_corte_data = next((item for item in cortes_summary if item["corte"] == selected_corte[0]), None)
+            accum_pts = active_corte_data["accumulated_points"] if active_corte_data else 0.0
+            accum_pct = active_corte_data["evaluated_percent"] if active_corte_data else 0.0
 
         is_passed = accum_pts >= passing_grade
         points_needed = round(max(0.0, passing_grade - accum_pts), 2) if not is_passed else 0.0
@@ -141,62 +189,123 @@ def SubjectsScreen(page: ft.Page, view_mode: str = "notas"):
         )
         page.show_dialog(snack)
 
-    lapso_bar_container = ft.Container(visible=is_student_high_school())
+    lapso_bar_container = ft.Container(visible=True)
 
     def render_lapso_bar():
-        if not is_student_high_school():
-            lapso_bar_container.visible = False
-            return
+        is_liceo = is_student_high_school()
         lapso_bar_container.visible = True
-        total_l = get_total_lapsos()
-        current_cursando = get_initial_lapso()
-        lapso_buttons = []
-        for l_idx in range(1, total_l + 1):
-            is_active = (l_idx == selected_lapso[0])
-            is_current = (l_idx == current_cursando)
 
-            def make_change_lapso(idx):
-                def _change(e):
-                    selected_lapso[0] = idx
-                    render_lapso_bar()
-                    render_subjects(current_subjects_cache)
-                    try:
-                        page.update()
-                    except Exception:
-                        pass
-                return _change
+        if is_liceo:
+            total_l = get_total_lapsos()
+            current_cursando = get_initial_lapso()
+            bar_buttons = []
+            for l_idx in range(1, total_l + 1):
+                is_active = (l_idx == selected_lapso[0])
+                is_current = (l_idx == current_cursando)
 
-            lapso_buttons.append(
-                ft.Container(
-                    content=ft.Row(
-                        [
-                            ft.Icon(
-                                ft.Icons.CHECK_CIRCLE if is_active else (ft.Icons.PLAY_ARROW_ROUNDED if is_current else ft.Icons.RADIO_BUTTON_UNCHECKED),
-                                size=13,
-                                color=AcademixColors.CYAN_NEON if is_active else (AcademixColors.YELLOW_NEON if is_current else ft.Colors.with_opacity(0.45, ft.Colors.WHITE)),
-                            ),
-                            ft.Column(
-                                [
-                                    ft.Text(f"{l_idx}º Lapso", size=11.5, weight=ft.FontWeight.BOLD if is_active else ft.FontWeight.NORMAL, color=ft.Colors.WHITE if is_active else ft.Colors.with_opacity(0.75, ft.Colors.WHITE)),
-                                    *( [ft.Text("Actual", size=9, weight=ft.FontWeight.BOLD, color=AcademixColors.YELLOW_NEON)] if is_current else [] ),
-                                ],
-                                spacing=0,
-                                alignment=ft.MainAxisAlignment.CENTER,
-                                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                            ),
-                        ],
-                        spacing=4,
-                        alignment=ft.MainAxisAlignment.CENTER,
-                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                    ),
-                    bgcolor=ft.Colors.with_opacity(0.24 if is_active else 0.06, AcademixColors.CYAN_NEON if is_active else ft.Colors.WHITE),
-                    border=ft.Border.all(1.5 if is_active else 1, AcademixColors.CYAN_NEON if is_active else (AcademixColors.YELLOW_NEON if is_current else ft.Colors.with_opacity(0.18, ft.Colors.WHITE))),
-                    border_radius=10,
-                    padding=ft.Padding(4, 7, 4, 7),
-                    expand=1,
-                    on_click=make_change_lapso(l_idx),
+                def make_change_lapso(idx):
+                    def _change(e):
+                        selected_lapso[0] = idx
+                        for s_item in current_subjects_cache:
+                            recalculate_subject_metrics_locally(s_item)
+                        render_lapso_bar()
+                        render_subjects(current_subjects_cache)
+                        try:
+                            page.update()
+                        except Exception:
+                            pass
+                    return _change
+
+                bar_buttons.append(
+                    ft.Container(
+                        content=ft.Row(
+                            [
+                                ft.Icon(
+                                    ft.Icons.CHECK_CIRCLE if is_active else (ft.Icons.PLAY_ARROW_ROUNDED if is_current else ft.Icons.RADIO_BUTTON_UNCHECKED),
+                                    size=13,
+                                    color=AcademixColors.CYAN_NEON if is_active else (AcademixColors.YELLOW_NEON if is_current else ft.Colors.with_opacity(0.45, ft.Colors.WHITE)),
+                                ),
+                                ft.Column(
+                                    [
+                                        ft.Text(f"{l_idx}º Lapso", size=11.5, weight=ft.FontWeight.BOLD if is_active else ft.FontWeight.NORMAL, color=ft.Colors.WHITE if is_active else ft.Colors.with_opacity(0.75, ft.Colors.WHITE)),
+                                        *([ft.Text("Actual", size=9, weight=ft.FontWeight.BOLD, color=AcademixColors.YELLOW_NEON)] if is_current else []),
+                                    ],
+                                    spacing=0,
+                                    alignment=ft.MainAxisAlignment.CENTER,
+                                    horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                                ),
+                            ],
+                            spacing=4,
+                            alignment=ft.MainAxisAlignment.CENTER,
+                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        ),
+                        bgcolor=ft.Colors.with_opacity(0.24 if is_active else 0.06, AcademixColors.CYAN_NEON if is_active else ft.Colors.WHITE),
+                        border=ft.Border.all(1.5 if is_active else 1, AcademixColors.CYAN_NEON if is_active else (AcademixColors.YELLOW_NEON if is_current else ft.Colors.with_opacity(0.18, ft.Colors.WHITE))),
+                        border_radius=10,
+                        padding=ft.Padding(4, 7, 4, 7),
+                        expand=1,
+                        on_click=make_change_lapso(l_idx),
+                    )
                 )
-            )
+
+            header_left_txt = f"Visualizando: {selected_lapso[0]}º Lapso"
+            header_right_txt = f"Cursando: {current_cursando}º Lapso"
+        else:
+            current_cursando = get_initial_corte()
+            bar_buttons = []
+            for c_idx in (1, 2, 3):
+                c_w = int(UNIVERSITY_CORTE_WEIGHTS[c_idx])
+                is_active = (c_idx == selected_corte[0])
+                is_current = (c_idx == current_cursando)
+
+                def make_change_corte(idx):
+                    def _change(e):
+                        selected_corte[0] = idx
+                        for s_item in current_subjects_cache:
+                            recalculate_subject_metrics_locally(s_item)
+                        render_lapso_bar()
+                        render_subjects(current_subjects_cache)
+                        try:
+                            page.update()
+                        except Exception:
+                            pass
+                    return _change
+
+                bar_buttons.append(
+                    ft.Container(
+                        content=ft.Row(
+                            [
+                                ft.Icon(
+                                    ft.Icons.CHECK_CIRCLE if is_active else (ft.Icons.PLAY_ARROW_ROUNDED if is_current else ft.Icons.RADIO_BUTTON_UNCHECKED),
+                                    size=13,
+                                    color=AcademixColors.CYAN_NEON if is_active else (AcademixColors.YELLOW_NEON if is_current else ft.Colors.with_opacity(0.45, ft.Colors.WHITE)),
+                                ),
+                                ft.Column(
+                                    [
+                                        ft.Text(f"{c_idx}° Corte ({c_w}%)", size=11, weight=ft.FontWeight.BOLD if is_active else ft.FontWeight.NORMAL, color=ft.Colors.WHITE if is_active else ft.Colors.with_opacity(0.75, ft.Colors.WHITE)),
+                                        *([ft.Text("Actual", size=9, weight=ft.FontWeight.BOLD, color=AcademixColors.YELLOW_NEON)] if is_current else []),
+                                    ],
+                                    spacing=0,
+                                    alignment=ft.MainAxisAlignment.CENTER,
+                                    horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                                ),
+                            ],
+                            spacing=4,
+                            alignment=ft.MainAxisAlignment.CENTER,
+                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        ),
+                        bgcolor=ft.Colors.with_opacity(0.24 if is_active else 0.06, AcademixColors.CYAN_NEON if is_active else ft.Colors.WHITE),
+                        border=ft.Border.all(1.5 if is_active else 1, AcademixColors.CYAN_NEON if is_active else (AcademixColors.YELLOW_NEON if is_current else ft.Colors.with_opacity(0.18, ft.Colors.WHITE))),
+                        border_radius=10,
+                        padding=ft.Padding(4, 7, 4, 7),
+                        expand=1,
+                        on_click=make_change_corte(c_idx),
+                    )
+                )
+
+            sel_w = int(UNIVERSITY_CORTE_WEIGHTS[selected_corte[0]])
+            header_left_txt = f"Visualizando: {selected_corte[0]}° Corte ({sel_w}%)"
+            header_right_txt = f"Cursando: {current_cursando}° Corte"
 
         lapso_bar_container.content = ft.Column(
             [
@@ -205,15 +314,15 @@ def SubjectsScreen(page: ft.Page, view_mode: str = "notas"):
                         ft.Row(
                             [
                                 ft.Icon(ft.Icons.CALENDAR_MONTH, size=15, color=AcademixColors.CYAN_NEON),
-                                ft.Text(f"Visualizando: {selected_lapso[0]}º Lapso", size=12, weight=ft.FontWeight.BOLD, color=ft.Colors.WHITE),
+                                ft.Text(header_left_txt, size=12, weight=ft.FontWeight.BOLD, color=ft.Colors.WHITE),
                             ],
                             spacing=6,
                         ),
-                        ft.Text(f"Cursando: {current_cursando}º Lapso", size=11, weight=ft.FontWeight.BOLD, color=AcademixColors.YELLOW_NEON),
+                        ft.Text(header_right_txt, size=11, weight=ft.FontWeight.BOLD, color=AcademixColors.YELLOW_NEON),
                     ],
                     alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
                 ),
-                ft.Row(lapso_buttons, spacing=6),
+                ft.Row(bar_buttons, spacing=6),
             ],
             spacing=8,
         )
@@ -418,8 +527,10 @@ def SubjectsScreen(page: ft.Page, view_mode: str = "notas"):
                     show_snack(f"Has alcanzado el límite de {max_evals} evaluaciones para el Lapso {selected_lapso[0]}", error=True)
                     return
             else:
-                if len(existing_evals) >= int(max_evals):
-                    show_snack("Has alcanzado el límite máximo de evaluaciones configuradas para este periodo", error=True)
+                # En universidad se valida por el corte activo
+                corte_evals = [ev for ev in existing_evals if min(3, max(1, int(ev.get("corte_number", 1) or 1))) == selected_corte[0]]
+                if len(corte_evals) >= int(max_evals):
+                    show_snack(f"Has alcanzado el límite de {max_evals} evaluaciones para el Corte {selected_corte[0]}", error=True)
                     return
         open_eval_modal(subject_id)
 
@@ -446,6 +557,24 @@ def SubjectsScreen(page: ft.Page, view_mode: str = "notas"):
             border=ft.OutlineInputBorder(border_radius=12, side=ft.BorderSide(color=AcademixColors.CYAN_NEON, width=1.4)),
             label_style=ft.TextStyle(color=AcademixColors.CYAN_NEON, size=12, weight=ft.FontWeight.BOLD),
             visible=is_liceo,
+        )
+
+        # Dropdown de Corte para Estudiantes Universitarios (3 Cortes: 30%, 30%, 40%)
+        default_corte_val = str(min(3, max(1, int(eval_to_edit.get("corte_number", selected_corte[0]) if is_edit else selected_corte[0]))))
+        corte_dd = ft.Dropdown(
+            label="Corte Universitario",
+            value=default_corte_val,
+            options=[
+                ft.dropdown.Option("1", "1° Corte (Vale 30% del Semestre)"),
+                ft.dropdown.Option("2", "2° Corte (Vale 30% del Semestre)"),
+                ft.dropdown.Option("3", "3° Corte (Vale 40% del Semestre)"),
+            ],
+            filled=True,
+            bgcolor="#0F1E36",
+            color=ft.Colors.WHITE,
+            border=ft.OutlineInputBorder(border_radius=12, side=ft.BorderSide(color=AcademixColors.CYAN_NEON, width=1.4)),
+            label_style=ft.TextStyle(color=AcademixColors.CYAN_NEON, size=12, weight=ft.FontWeight.BOLD),
+            visible=not is_liceo,
         )
 
         name_field = ft.TextField(
@@ -531,6 +660,7 @@ def SubjectsScreen(page: ft.Page, view_mode: str = "notas"):
                 return
 
             target_lapso_int = int(lapso_dd.value) if is_liceo else 1
+            target_corte_int = int(corte_dd.value) if not is_liceo else 1
 
             # Validar que la sumatoria acumulada de ponderaciones no exceda el 100%
             if current_sub:
@@ -542,11 +672,11 @@ def SubjectsScreen(page: ft.Page, view_mode: str = "notas"):
                 else:
                     existing_weight = sum(
                         ev.get("weight_percent", 0.0) for ev in current_sub.get("evaluations", [])
-                        if not (is_edit and ev["id"] == eval_to_edit["id"])
+                        if min(3, max(1, int(ev.get("corte_number", 1) or 1))) == target_corte_int and not (is_edit and ev["id"] == eval_to_edit["id"])
                     )
 
                 if existing_weight + weight > 100.0:
-                    scope_label = f"en el Lapso {target_lapso_int}" if is_liceo else ""
+                    scope_label = f"en el Lapso {target_lapso_int}" if is_liceo else f"en el Corte {target_corte_int}"
                     modal_error.value = f"La ponderación acumulada ({existing_weight + weight:.1f}%) {scope_label} excedería el 100% permitido."
                     modal_error.visible = True
                     page.update()
@@ -579,6 +709,7 @@ def SubjectsScreen(page: ft.Page, view_mode: str = "notas"):
                 "weight_percent": weight,
                 "score": score,
                 "lapso_number": target_lapso_int,
+                "corte_number": target_corte_int,
             }
 
             try:
@@ -620,6 +751,8 @@ def SubjectsScreen(page: ft.Page, view_mode: str = "notas"):
         ]
         if is_liceo:
             modal_controls.append(lapso_dd)
+        else:
+            modal_controls.append(corte_dd)
         modal_controls.extend([
             name_field,
             desc_field,
@@ -739,7 +872,7 @@ def SubjectsScreen(page: ft.Page, view_mode: str = "notas"):
         req_avg = sub.get("required_average_remaining")
 
         # Badge de Puntos Reales sobre 20
-        lapso_prefix = f"Lapso {selected_lapso[0]}: " if is_liceo else ""
+        lapso_prefix = f"Lapso {selected_lapso[0]}: " if is_liceo else f"Corte {selected_corte[0]}: "
         if accum_pct > 0:
             if is_passed:
                 avg_badge_text = f"⭐ {lapso_prefix}{accum_pts:.2f} / {int(max_scale)} pts (¡Aprobado!)"
@@ -758,7 +891,7 @@ def SubjectsScreen(page: ft.Page, view_mode: str = "notas"):
             avg_color = ft.Colors.with_opacity(0.6, ft.Colors.WHITE)
 
         # Texto descriptivo de proyección
-        period_term = f"el Lapso {selected_lapso[0]}" if is_liceo else "la materia"
+        period_term = f"el Lapso {selected_lapso[0]}" if is_liceo else f"el Corte {selected_corte[0]}"
         if is_passed:
             projection_desc = f"🎉 ¡Objetivo superado! Ya acumulaste {accum_pts:.2f} de los {int(passing_grade)} puntos requeridos para {period_term}."
             desc_color = AcademixColors.SUCCESS
@@ -774,11 +907,11 @@ def SubjectsScreen(page: ft.Page, view_mode: str = "notas"):
         pts_flex = max(1, int((accum_pts / max_scale) * 100)) if accum_pts > 0 else 0
         empty_flex = max(1, 100 - pts_flex)
 
-        # Filtrar evaluaciones del lapso seleccionado si es liceo
+        # Filtrar evaluaciones del lapso o corte seleccionado
         if is_liceo:
             display_evals = [ev for ev in evals if int(ev.get("lapso_number", 1)) == selected_lapso[0]]
         else:
-            display_evals = evals
+            display_evals = [ev for ev in evals if min(3, max(1, int(ev.get("corte_number", 1) or 1))) == selected_corte[0]]
 
         # Construir lista de evaluaciones con aporte a la definitiva
         eval_rows = []
@@ -912,7 +1045,7 @@ def SubjectsScreen(page: ft.Page, view_mode: str = "notas"):
             no_evals_msg = (
                 f"No has registrado evaluaciones en el Lapso {selected_lapso[0]} para esta materia. Haz clic en '+ Evaluación' para agregar la primera."
                 if is_liceo
-                else "No has agregado evaluaciones a esta materia. Haz clic en '+ Evaluación' para registrar el primer examen o tarea."
+                else f"No has registrado evaluaciones en el Corte {selected_corte[0]} para esta materia. Haz clic en '+ Evaluación' para agregar la primera."
             )
             eval_rows.append(
                 ft.Text(
@@ -994,6 +1127,7 @@ def SubjectsScreen(page: ft.Page, view_mode: str = "notas"):
                                 ],
                                 alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
                                 vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                                wrap=True,
                             ),
                             ft.Row(lapsos_chips, spacing=6, wrap=True),
                         ],
@@ -1004,9 +1138,92 @@ def SubjectsScreen(page: ft.Page, view_mode: str = "notas"):
                     bgcolor=ft.Colors.with_opacity(0.1, ft.Colors.BLACK),
                 )
             )
+        else:
+            # Resumen de los 3 Cortes Universitarios (30% / 30% / 40%)
+            cortes_chips = []
+            for item in sub.get("cortes_summary", []) or []:
+                c_num = item["corte"]
+                c_w = int(item.get("weight_percent", UNIVERSITY_CORTE_WEIGHTS.get(c_num, 30)))
+                c_pts = item.get("accumulated_points", 0.0)
+                c_w_pts = item.get("weighted_points", 0.0)
+                c_pct = item.get("evaluated_percent", 0.0)
+                is_selected = (c_num == selected_corte[0])
+
+                chip_label = f"C{c_num} ({c_w}%): {c_pts:.1f} pts (+{c_w_pts:.2f})" if c_pct > 0 else f"C{c_num} ({c_w}%): Sin notas"
+                chip_border_col = AcademixColors.CYAN_NEON if is_selected else ft.Colors.with_opacity(0.25, ft.Colors.WHITE)
+                chip_text_col = AcademixColors.CYAN_NEON if is_selected else (AcademixColors.SUCCESS if c_pts >= passing_grade else ft.Colors.with_opacity(0.8, ft.Colors.WHITE))
+
+                def on_corte_chip_click(e, cn=c_num):
+                    selected_corte[0] = cn
+                    for s_item in current_subjects_cache:
+                        recalculate_subject_metrics_locally(s_item)
+                    render_lapso_bar()
+                    render_subjects(current_subjects_cache)
+                    try:
+                        page.update()
+                    except Exception:
+                        pass
+
+                cortes_chips.append(
+                    ft.Container(
+                        content=ft.Text(chip_label, size=11, weight=ft.FontWeight.BOLD if is_selected else ft.FontWeight.NORMAL, color=chip_text_col),
+                        bgcolor=ft.Colors.with_opacity(0.2 if is_selected else 0.08, AcademixColors.CYAN_NEON if is_selected else ft.Colors.WHITE),
+                        border=ft.Border.all(1.5 if is_selected else 1, chip_border_col),
+                        border_radius=8,
+                        padding=ft.Padding(8, 4, 8, 4),
+                        tooltip=f"Ver evaluaciones del {c_num}° Corte ({c_pct:.0f}% del corte evaluado)",
+                        on_click=on_corte_chip_click,
+                    )
+                )
+
+            sem_def = sub.get("semester_definitiva")
+            sem_pct = sub.get("semester_evaluated_percent") or 0.0
+            if sem_def is not None:
+                sem_text = f"Definitiva Semestre: {sem_def:.2f} / {int(max_scale)} pts ({sem_pct:.0f}% evaluado)"
+                sem_col = AcademixColors.SUCCESS if sem_def >= passing_grade else AcademixColors.CYAN_NEON
+            else:
+                sem_text = f"Definitiva Semestre: En progreso (0% de 100%)"
+                sem_col = ft.Colors.with_opacity(0.7, ft.Colors.WHITE)
+
+            semester_badge = ft.Container(
+                content=ft.Row(
+                    [
+                        ft.Icon(ft.Icons.SCHOOL, size=14, color=sem_col),
+                        ft.Text(sem_text, size=11, weight=ft.FontWeight.BOLD, color=sem_col),
+                    ],
+                    spacing=6,
+                ),
+                bgcolor=ft.Colors.with_opacity(0.14, sem_col),
+                border=ft.Border.all(1, ft.Colors.with_opacity(0.35, sem_col)),
+                border_radius=8,
+                padding=ft.Padding(8, 4, 8, 4),
+            )
+
+            liceo_header_controls.append(
+                ft.Container(
+                    content=ft.Column(
+                        [
+                            ft.Row(
+                                [
+                                    ft.Text("Cortes del Semestre (30% / 30% / 40%):", size=11, weight=ft.FontWeight.BOLD, color=ft.Colors.with_opacity(0.7, ft.Colors.WHITE)),
+                                    semester_badge,
+                                ],
+                                alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                                wrap=True,
+                            ),
+                            ft.Row(cortes_chips, spacing=6, wrap=True),
+                        ],
+                        spacing=6,
+                    ),
+                    padding=ft.Padding(10, 8, 10, 8),
+                    border_radius=10,
+                    bgcolor=ft.Colors.with_opacity(0.1, ft.Colors.BLACK),
+                )
+            )
 
         # Tarjeta de la Materia
-        add_eval_label = f"Evaluación (L{selected_lapso[0]})" if is_liceo else "Evaluación"
+        add_eval_label = f"Evaluación (L{selected_lapso[0]})" if is_liceo else f"Evaluación (C{selected_corte[0]})"
 
         card = ft.Container(
             content=ft.Column(
@@ -1081,7 +1298,7 @@ def SubjectsScreen(page: ft.Page, view_mode: str = "notas"):
                         [
                             ft.Row(
                                 [
-                                    ft.Text(f"Puntos Ganados ({'Lapso ' + str(selected_lapso[0]) if is_liceo else 'Materia'}): {accum_pts:.2f} / {int(max_scale)} pts", size=12, weight=ft.FontWeight.BOLD, color=AcademixColors.CYAN_NEON),
+                                    ft.Text(f"Puntos Ganados ({'Lapso ' + str(selected_lapso[0]) if is_liceo else 'Corte ' + str(selected_corte[0])}): {accum_pts:.2f} / {int(max_scale)} pts", size=12, weight=ft.FontWeight.BOLD, color=AcademixColors.CYAN_NEON),
                                     ft.Text(f"Evaluado: {accum_pct:.0f}% de 100%", size=11, color=ft.Colors.with_opacity(0.7, ft.Colors.WHITE)),
                                 ],
                                 alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
@@ -1123,7 +1340,7 @@ def SubjectsScreen(page: ft.Page, view_mode: str = "notas"):
                     # Sub-sección de Evaluaciones
                     ft.Row(
                         [
-                            ft.Text(f"Evaluaciones ({'Lapso ' + str(selected_lapso[0]) if is_liceo else 'Periodo'}):", size=13, weight=ft.FontWeight.W_600, color=ft.Colors.with_opacity(0.85, ft.Colors.WHITE)),
+                            ft.Text(f"Evaluaciones ({'Lapso ' + str(selected_lapso[0]) if is_liceo else 'Corte ' + str(selected_corte[0])}):", size=13, weight=ft.FontWeight.W_600, color=ft.Colors.with_opacity(0.85, ft.Colors.WHITE)),
                             ft.TextButton(
                                 add_eval_label,
                                 icon=ft.Icons.ADD,
@@ -1210,7 +1427,7 @@ def SubjectsScreen(page: ft.Page, view_mode: str = "notas"):
                     ft.Column(
                         [
                             ft.Text("Notas & Asignaturas 📝", size=19, weight=ft.FontWeight.BOLD, color=ft.Colors.WHITE),
-                            ft.Text("Gestión escolar por lapsos y definitiva anual" if is_student_high_school() else "Puntos acumulados y metas por materia", size=12, color=ft.Colors.with_opacity(0.6, ft.Colors.WHITE)),
+                            ft.Text("Gestión escolar por lapsos y definitiva anual" if is_student_high_school() else "Gestión universitaria por 3 cortes (30% / 30% / 40%)", size=12, color=ft.Colors.with_opacity(0.6, ft.Colors.WHITE)),
                         ],
                         spacing=2,
                         expand=True,
@@ -1232,7 +1449,7 @@ def SubjectsScreen(page: ft.Page, view_mode: str = "notas"):
             ),
             ft.Container(height=10),
             lapso_bar_container,
-            ft.Container(height=8 if is_student_high_school() else 0),
+            ft.Container(height=8),
             loading_ring,
             subjects_container,
             ft.Container(height=20),
