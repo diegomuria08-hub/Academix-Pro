@@ -255,6 +255,7 @@ def SubjectsScreen(page: ft.Page, view_mode: str = "notas"):
             bar_buttons = []
             for c_idx in (1, 2, 3):
                 c_w = int(UNIVERSITY_CORTE_WEIGHTS[c_idx])
+                c_pts_cap = 6 if c_idx in (1, 2) else 8
                 is_active = (c_idx == selected_corte[0])
                 is_current = (c_idx == current_cursando)
 
@@ -282,7 +283,7 @@ def SubjectsScreen(page: ft.Page, view_mode: str = "notas"):
                                 ),
                                 ft.Column(
                                     [
-                                        ft.Text(f"{c_idx}° Corte ({c_w}%)", size=11, weight=ft.FontWeight.BOLD if is_active else ft.FontWeight.NORMAL, color=ft.Colors.WHITE if is_active else ft.Colors.with_opacity(0.75, ft.Colors.WHITE)),
+                                        ft.Text(f"{c_idx}° Corte ({c_w}% · {c_pts_cap}pts)", size=10.5, weight=ft.FontWeight.BOLD if is_active else ft.FontWeight.NORMAL, color=ft.Colors.WHITE if is_active else ft.Colors.with_opacity(0.75, ft.Colors.WHITE)),
                                         *([ft.Text("Actual", size=9, weight=ft.FontWeight.BOLD, color=AcademixColors.YELLOW_NEON)] if is_current else []),
                                     ],
                                     spacing=0,
@@ -304,7 +305,8 @@ def SubjectsScreen(page: ft.Page, view_mode: str = "notas"):
                 )
 
             sel_w = int(UNIVERSITY_CORTE_WEIGHTS[selected_corte[0]])
-            header_left_txt = f"Visualizando: {selected_corte[0]}° Corte ({sel_w}%)"
+            sel_cap = 6 if selected_corte[0] in (1, 2) else 8
+            header_left_txt = f"Visualizando: {selected_corte[0]}° Corte ({sel_w}% · {sel_cap} pts)"
             header_right_txt = f"Cursando: {current_cursando}° Corte"
 
         lapso_bar_container.content = ft.Column(
@@ -874,6 +876,7 @@ def SubjectsScreen(page: ft.Page, view_mode: str = "notas"):
 
         # Badge de Puntos Reales sobre 20
         lapso_prefix = f"Lapso {selected_lapso[0]}: " if is_liceo else ""
+        curr_avg_norm = (accum_pts / (accum_pct / 100.0)) if accum_pct > 0 else 0.0
         if accum_pct > 0:
             if is_passed:
                 avg_badge_text = f"⭐ {lapso_prefix}{accum_pts:.2f} / {int(max_scale)} pts (¡Aprobado!)"
@@ -881,7 +884,7 @@ def SubjectsScreen(page: ft.Page, view_mode: str = "notas"):
             elif max_possible < passing_grade:
                 avg_badge_text = f"❌ {lapso_prefix}{accum_pts:.2f} / {int(max_scale)} pts (Reprobado)"
                 avg_color = AcademixColors.ERROR
-            elif accum_pts >= passing_grade * 0.7:
+            elif curr_avg_norm >= passing_grade:
                 avg_badge_text = f"🔥 {lapso_prefix}{accum_pts:.2f} / {int(max_scale)} pts (Faltan {points_needed:.2f})"
                 avg_color = AcademixColors.CYAN_NEON
             else:
